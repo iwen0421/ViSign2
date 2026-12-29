@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>手语 21 点关键点工作台</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      margin: 0;
+      padding: 16px;
+      background: #111318;
+      color: #f3f4f6;
+    }
+    .layout {
+      display: flex;
+      gap: 16px;
+      flex-wrap: wrap;
+      align-items: flex-start;
+    }
+    .stage {
+      position: relative;
+      width: 640px;
+      max-width: 100%;
+      aspect-ratio: 4 / 3;
+      background: #000;
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    video, canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .panel {
+      flex: 1;
+      min-width: 280px;
+      background: #1b1f27;
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .result-box {
+      font-size: 28px;
+      font-weight: 700;
+      padding: 12px;
+      margin: 12px 0;
+      background: #111318;
+      border-radius: 8px;
+      min-height: 42px;
+    }
+    button, input {
+      padding: 8px 12px;
+      border-radius: 6px;
+      border: 1px solid #374151;
+      background: #262b36;
+      color: #fff;
+      margin: 4px 4px 4px 0;
+    }
+    button { cursor: pointer; }
+    button:hover { background: #374151; }
+    pre {
+      background: #111318;
+      padding: 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      overflow: auto;
+      max-height: 220px;
+    }
+  </style>
+</head>
+<body>
+  <h2>手语 21 点关键点工作台（新起点）</h2>
+
+  <div class="layout">
+    <div class="stage">
+      <video id="video" playsinline autoplay muted></video>
+      <canvas id="canvas"></canvas>
+    </div>
+
+    <div class="panel">
+      <div>
+        <button id="startBtn">开启摄像头</button>
+        <label><input type="checkbox" id="mirrorChk" checked /> 画面镜像</label>
+      </div>
+
+      <div class="result-box" id="predictionBox">等待手势...</div>
+
+      <hr style="border-color: #2d3340; margin: 14px 0;" />
+
+      <div>
+        <strong>样本采集（用于后续训轻量模型）</strong><br />
+        <input id="labelInput" placeholder="输入标签，如 A、O、G、HELLO" style="width: 170px;" />
+        <button id="recordBtn">录制当前帧</button>
+        <button id="exportBtn">导出 JSON</button>
+        <button id="clearSamplesBtn">清空样本</button>
+      </div>
+      <div id="sampleCount" style="margin-top: 8px; font-size: 13px; color: #9ca3af;">
+        已收集样本：0 条
+      </div>
+
+      <pre id="debugInfo">等待关键点数据...</pre>
+    </div>
+  </div>
+
+  <!-- 使用 MediaPipe Tasks Vision CDN -->
+  <script type="module">
+    import {
+      HandLandmarker,
+      FilesetResolver,
+      DrawingUtils
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm";
+
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const startBtn = document.getElementById("startBtn");
+    const mirrorChk = document.getElementById("mirrorChk");
+    const predictionBox = document.getElementById("predictionBox");
+    const labelInput = document.getElementById("labelInput");
+    const recordBtn = document.getElementById("recordBtn");
+    const exportBtn = document.getElementById("exportBtn");
+    const clearSamplesBtn = document.getElementById("clearSamplesBtn");
+    const sampleCountEl = document.getElementById("sampleCount");
+    const debugInfo = document.getElementById("debugInfo");
+
+    let handLandmarker = null;
+    let running = false;
+    let latestNorm = null;
+    const samples = [];
+
+    // 1. 核心：21 点平移归零 + 手掌尺度归一化
+    function normalizeLandmarks(landmarks, mirrorX = false) {
+      if (!landmarks || landmarks.length < 21) return null;
+
+      const wrist = landmarks[0];
+      const middleMcp = landmarks[9];
+      const palmScale = Math.max(
+        Math.hypot(middleMcp.x - wrist.x, middleMcp.y - wrist.y),
+        1e-4
+      );
+
+      const flat = [];
+      const points = landmarks.map((pt) => {
+        let nx = (pt.x - wrist.x) / palmScale;
+        const ny = (pt.y - wrist.y) / palmScale;
+        const nz = ((pt.z ?? 0) - (wrist.z ?? 0)) / palmScale;
+
+        if (mirrorX) nx = -nx;
+        flat.push(nx, ny, nz);
+        return { x: nx, y: ny, z: nz };
+      });
+
+      return { points, flat, palmScale };
+    }
+
+    // 2. 识别占位函数（后面我们把规则、二次校验或 AI 模型接在这里）
+    function classifyHand(normData, rawLandmarks) {
+      if (!normData) return "-";
+      return "已提取 63 维归一化特征";
+    }
+
+    // 3. 初始化 MediaPipe HandLandmarker
+    async function initHandLandmarker() {
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+      );
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numHands: 1
+      });
+    }
+
+    // 4. 开启摄像头并开始循环
+    startBtn.addEventListener("click", async () => {
+      if (running) return;
+      startBtn.disabled = true;
+      startBtn.textContent = "加载中...";
+
+      try {
+        if (!handLandmarker) {
+          await initHandLandmarker();
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: 640, height: 480 },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+
+        canvas.width = video.videoWidth || 640;
+        canvas.height = video.videoHeight || 480;
+        running = true;
+        startBtn.textContent = "摄像头运行中";
+        requestAnimationFrame(loop);
+      } catch (err) {
+        startBtn.disabled = false;
+        startBtn.textContent = "开启摄像头";
+        predictionBox.textContent = "启动失败：" + err.message;
+      }
+    });
+
+    const drawingUtils = new DrawingUtils(ctx);
+    let lastVideoTime = -1;
+
+    function loop() {
+      if (!running) return;
+
+      const isMirror = mirrorChk.checked;
+      video.style.transform = isMirror ? "scaleX(-1)" : "none";
+      canvas.style.transform = isMirror ? "scaleX(-1)" : "none";
+
+      if (video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        const results = handLandmarker.detectForVideo(video, performance.now());
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        const hand = results.landmarks?.[0];
+
+        if (hand) {
+          drawingUtils.drawConnectors(hand, HandLandmarker.HAND_CONNECTIONS, {
+            color: "#22c55e",
+            lineWidth: 2
+          });
+          drawingUtils.drawLandmarks(hand, { color: "#f97316", radius: 3 });
+
+          // 若画面开启镜像，x 坐标也镜像对齐，保证和视觉及特征一致
+          const aligned = isMirror
+            ? hand.map((p) => ({ x: 1 - p.x, y: p.y, z: p.z }))
+            : hand;
+
+          latestNorm = normalizeLandmarks(aligned, false);
+          const label = classifyHand(latestNorm, aligned);
+          predictionBox.textContent = label;
+
+          debugInfo.textContent = JSON.stringify(
+            {
+              palmScale: Number(latestNorm.palmScale.toFixed(4)),
+              indexTipNorm: {
+                x: Number(latestNorm.points[8].x.toFixed(2)),
+                y: Number(latestNorm.points[8].y.toFixed(2))
+              }
+            },
+            null,
+            2
+          );
+        } else {
+          latestNorm = null;
+          predictionBox.textContent = "未检测到手部";
+        }
+      }
+
+      requestAnimationFrame(loop);
+    }
+
+    // 5. 样本录制与导出
+    recordBtn.addEventListener("click", () => {
+      const label = labelInput.value.trim();
+      if (!label) {
+        alert("请先输入手势标签（例如 A、O、G）");
+        return;
+      }
+      if (!latestNorm) {
+        alert("当前画面没有检测到手部");
+        return;
+      }
+      samples.push({
+        label,
+        features: latestNorm.flat.map((v) => Number(v.toFixed(5))),
+        timestamp: Date.now()
+      });
+      sampleCountEl.textContent = `已收集样本：${samples.length} 条`;
+    });
+
+    exportBtn.addEventListener("click", () => {
+      const blob = new Blob([JSON.stringify(samples, null, 2)], {
+        type: "application/json"
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "sign_landmarks_dataset.json";
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    clearSamplesBtn.addEventListener("click", () => {
+      samples.length = 0;
+      sampleCountEl.textContent = "已收集样本：0 条";
+    });
+  </script>
+</body>
+</html>
